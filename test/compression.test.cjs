@@ -36,6 +36,79 @@ test('all local modes preserve format, visual dimensions and transparency; lossl
   assert.equal(meta.width, 96); assert.equal(meta.height, 128);
 });
 
+test('mismatched PNG/JPEG contents encode by suffix in all local modes', async t => {
+  const { png, jpg } = await fixture(t);
+  // JPEG 允许尾随数据，确保转 PNG 后仍有缩小空间，覆盖真实保存分支。
+  const paddedJpg = Buffer.concat([jpg, Buffer.alloc(png.length)]);
+  for (const mode of ['lossless', 'high', 'extreme']) {
+    for (const [original, extension, format] of [[png, '.jpg', 'jpeg'], [png, '.jpeg', 'jpeg'], [paddedJpg, '.png', 'png']]) {
+      const result = await encode(original, extension, mode);
+      assert.equal(result.optimized, true);
+      const meta = await sharp(result.buffer).metadata();
+      assert.equal(meta.format, format);
+      assert.equal(meta.width, 128); assert.equal(meta.height, 96);
+      assert.equal(meta.hasAlpha, false);
+      if (mode === 'lossless' && extension === '.png') {
+        assert.deepEqual(await sharp(result.buffer).raw().toBuffer(), await sharp(jpg).raw().toBuffer());
+      }
+    }
+  }
+  const transparent = await sharp({ create: { width: 32, height: 32, channels: 4, background: '#ff000000' } })
+    .png({ compressionLevel: 0 }).toBuffer();
+  const flattened = await encode(transparent, '.jpg', 'high');
+  assert.equal(flattened.optimized, true);
+  assert.deepEqual([...await sharp(flattened.buffer).raw().toBuffer()], Array(32 * 32 * 3).fill(255));
+  const tiny = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'red' } }).png().toBuffer();
+  const unchanged = await encode(tiny, '.jpg', 'lossless');
+  assert.equal(unchanged.optimized, false);
+  assert.deepEqual(unchanged.buffer, tiny);
+  const webp = await sharp(png).webp().toBuffer();
+  await assert.rejects(encode(webp, '.jpg', 'high'), /仅支持静态/);
+});
+
+test('suffix conversion preserves names, originals, meta files and overwrite backups', async t => {
+  const { root, png } = await fixture(t);
+  const input = path.join(root, '实际为PNG.jpg');
+  await fs.writeFile(input, png);
+  await fs.writeFile(input + '.meta', 'original-uuid');
+  const options = { mode: 'high', relative: path.basename(input), outputRoot: path.join(root, 'out'), backupRoot: path.join(root, 'backup') };
+  const saved = await processImage({ path: input }, options);
+  assert.equal(saved.optimized, true);
+  assert.equal(saved.output, path.join(options.outputRoot, path.basename(input)));
+  assert.equal((await sharp(saved.output).metadata()).format, 'jpeg');
+  assert.deepEqual(await fs.readFile(input), png);
+  const overwritten = await processImage({ path: input }, { ...options, overwrite: true });
+  assert.equal(overwritten.optimized, true);
+  assert.equal(overwritten.output, input);
+  assert.equal((await sharp(input).metadata()).format, 'jpeg');
+  assert.deepEqual(await fs.readFile(overwritten.backup), png);
+  assert.equal(await fs.readFile(input + '.meta', 'utf8'), 'original-uuid');
+});
+
+test('Tinify converts mismatched content before upload and validates the suffix format', async t => {
+  const { png, jpg } = await fixture(t);
+  const paddedJpg = Buffer.concat([jpg, Buffer.alloc(png.length)]);
+  for (const [original, extension, format, mime] of [[png, '.jpg', 'jpeg', 'image/jpeg'], [png, '.jpeg', 'jpeg', 'image/jpeg'], [paddedJpg, '.png', 'png', 'image/png']]) {
+    let upload, calls = 0;
+    const result = await encode(original, extension, 'tinify', { apiKey: 'fake-key', fetchImpl: async (url, options) => {
+      if (++calls === 1) {
+        upload = options.body;
+        assert.equal(options.headers['Content-Type'], mime);
+        assert.equal((await sharp(upload).metadata()).format, format);
+        return new Response('', { status: 201, headers: { location: 'https://api.tinify.com/output/test' } });
+      }
+      return new Response(upload, { status: 200 });
+    } });
+    assert.equal(calls, 2);
+    assert.equal(result.optimized, true);
+    assert.equal((await sharp(result.buffer).metadata()).format, format);
+  }
+  let calls = 0;
+  await assert.rejects(encode(png, '.jpg', 'tinify', { apiKey: 'fake-key', fetchImpl: async () => ++calls === 1
+    ? new Response('', { status: 201, headers: { location: 'https://api.tinify.com/output/test' } })
+    : new Response(png, { status: 200 }) }), /格式、尺寸或透明通道异常/);
+});
+
 test('recursive collection handles Unicode, duplicates, nonimages and same-name outputs', async t => {
   const { root, png } = await fixture(t);
   await fs.mkdir(path.join(root, '图片/子目录'), { recursive: true });
